@@ -1,5 +1,5 @@
 # Static benchmark upstream image: docker build -t upstream-mock:bench bench/upstream-mock
-FROM rust:1.99-alpine@sha256:27cd9befd4a05d6f6eb407c3e28365f5092f008bfc5946207cca76ae5179ef23 AS build
+FROM rust:1.100-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS build
 RUN apk add --no-cache musl-dev
 WORKDIR /b
 COPY Cargo.toml Cargo.lock ./
