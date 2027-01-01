@@ -100,5 +100,5 @@
 
   // The rules page has forms, so it never refreshes itself.
   const page = document.body.dataset.page;
-  if (page === 'log') tail(); else if (page === 'dash' || page === 'clients') refreshing();
+  if (page === 'log') tail(); else if (page === 'dash' || (page === 'clients' && !document.querySelector('form[action="/settings"]'))) refreshing();
 })();

@@ -166,3 +166,8 @@ td button, .result button { min-height: 1.9rem; padding: 0.1rem 0.5rem; font-siz
 @media (prefers-reduced-motion: no-preference) {
   button { transition: border-color 0.15s; }
 }
+
+.controls { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; }
+.controls strong { margin-right: auto; }
+summary { color: var(--accent); cursor: pointer; }
+details .filters { margin-top: .75rem; }

@@ -1,4 +1,4 @@
-//! Read-only dashboard, query-log, rules and clients pages.
+//! Dashboard, query-log, rules and clients pages.
 //!
 //! Server-rendered: every page and JSON document is built here from data the
 //! handler collected, and every DNS name or other client-controlled string is
@@ -46,7 +46,7 @@ const PAGES: [(&str, &str, &str); 4] = [
 ];
 
 /// The common head, navigation and script around one page's content.
-fn shell(page: &str, content: &str) -> String {
+pub(crate) fn shell(page: &str, content: &str) -> String {
     let mut nav = String::new();
     let mut title = "";
     for (id, path, name) in PAGES {
@@ -377,8 +377,28 @@ fn top_table(out: &mut String, title: &str, items: &[Top], domain: bool, empty: 
 }
 
 pub fn dashboard_html(d: &Dash<'_>) -> String {
+    render_dashboard(d, None, true)
+}
+
+pub fn render_dashboard(d: &Dash<'_>, editor: Option<&Editor<'_>>, enabled: bool) -> String {
     let b = &d.board;
     let mut c = String::with_capacity(8192);
+    if let Some(editor) = editor {
+        let hidden = editor.hidden();
+        let (tag, state, action, label) = if enabled {
+            ("ok", "On", "disable", "Disable blocking")
+        } else {
+            ("warn", "Off", "enable", "Enable blocking")
+        };
+        let _ = write!(
+            c,
+            r#"<section class="card controls"><strong>DNS blocking <span class="tag {tag}">{state}</span></strong>
+            <form method="post" action="/settings">{hidden}<button name="action" value="{action}">{label}</button></form>
+            <form method="post" action="/logout">{hidden}<button>Log out</button></form></section>"#
+        );
+    } else if !enabled {
+        c.push_str(r#"<p class="tag warn">DNS blocking is off</p>"#);
+    }
     let _ = write!(
         c,
         "<section class=\"hero\"><div><span class=\"label\">Queries per second</span><span class=\"big\">{:.1}</span></div>",
@@ -1021,8 +1041,44 @@ fn validation_html(out: &mut String, v: &Validation) {
     out.push_str("</div>");
 }
 
+pub struct Editor<'a> {
+    pub csrf: &'a str,
+    pub revision: u64,
+    pub overlay: bool,
+    pub message: &'a str,
+}
+
+impl Editor<'_> {
+    fn hidden(&self) -> String {
+        format!(
+            r#"<input type="hidden" name="csrf" value="{}"><input type="hidden" name="revision" value="{}">"#,
+            esc(self.csrf),
+            self.revision
+        )
+    }
+}
+
 pub fn rules_page(p: &RulesPage<'_>) -> String {
+    render_rules_page(p, None)
+}
+
+pub fn editable_rules_page(p: &RulesPage<'_>, editor: &Editor<'_>) -> String {
+    render_rules_page(p, Some(editor))
+}
+
+fn render_rules_page(p: &RulesPage<'_>, editor: Option<&Editor<'_>>) -> String {
     let mut c = String::with_capacity(8192);
+    let hidden = editor.map_or_else(String::new, Editor::hidden);
+    if let Some(e) = editor {
+        c.push_str("<section class=\"card\"><h2>Rule editing enabled</h2><p role=\"status\">");
+        esc_into(&mut c, e.message);
+        c.push_str(if e.overlay {
+            "</p><p>Using rules saved here.</p>"
+        } else {
+            "</p><p>Using rules from the configuration file.</p>"
+        });
+        let _ = write!(c, "<form method=\"post\" action=\"/logout\">{hidden}<button>Log out</button></form></section>");
+    }
     c.push_str(
         "<section class=\"card\"><h2>Test a domain</h2>\
          <p class=\"muted\">Shows what the server would answer, using the same decision code, in the same order: \
@@ -1030,6 +1086,7 @@ pub fn rules_page(p: &RulesPage<'_>) -> String {
          cache and upstreams. Nothing is sent upstream or counted.</p>\
          <form class=\"filters\" method=\"post\" action=\"/rules#result\">",
     );
+    c.push_str(&hidden);
     input(&mut c, "Domain", "name", &p.form.name, "ads.example.com");
     c.push_str("<label>Type<select name=\"qtype\">");
     for t in TEST_TYPES {
@@ -1044,18 +1101,25 @@ pub fn rules_page(p: &RulesPage<'_>) -> String {
     }
     c.push_str("</section>");
 
-    c.push_str(
-        "<section class=\"card\"><h2>User rules</h2>\
-         <p class=\"muted\">Check rules with the parser the server uses. Nothing is saved: copy the result into \
-         <code>user_rules</code> in the ConfigMap. The box starts with the current user rules.</p>\
-         <form method=\"post\" action=\"/rules#validation\"><textarea name=\"rules\" rows=\"10\" maxlength=\"16000\" \
-         spellcheck=\"false\" autocomplete=\"off\" aria-label=\"User rules, one per line\">",
-    );
+    c.push_str("<section class=\"card\"><h2>User rules</h2><p class=\"muted\">");
+    c.push_str(if editor.is_some() {
+        "Enter one rule per line. Validate to preview changes. Saving an empty list clears all user rules."
+    } else {
+        "Check rules with the parser the server uses. Nothing is saved: copy the result into <code>user_rules</code> in the ConfigMap. The box starts with the current user rules."
+    });
+    let _ = write!(c, "</p><form method=\"post\" action=\"/rules#validation\">{hidden}<textarea name=\"rules\" rows=\"10\" maxlength=\"16000\" spellcheck=\"false\" autocomplete=\"off\" aria-label=\"User rules, one per line\">");
     match &p.editor {
         Some(text) => esc_into(&mut c, text),
         None => esc_into(&mut c, &p.user_rules.join("\n")),
     }
-    c.push_str("</textarea><p><button type=\"submit\">Validate</button></p></form>");
+    c.push_str("</textarea><p><button type=\"submit\" name=\"action\" value=\"validate\">Validate</button>");
+    if editor.is_some() {
+        c.push_str(" <button type=\"submit\" name=\"action\" value=\"save\">Save and apply</button>");
+    }
+    c.push_str("</p></form>");
+    if editor.is_some_and(|e| e.overlay) {
+        let _ = write!(c, "<form method=\"post\" action=\"/rules\">{hidden}<p>Discard these edits and reload user rules from the configuration file.</p><button name=\"action\" value=\"restore\">Restore base rules</button></form>");
+    }
     if let Some(text) = &p.editor {
         validation_html(&mut c, &validate_rules(text));
     }
@@ -1148,8 +1212,38 @@ pub fn clients_rows(top: &[Top], cfg: &Config, arp: &ArpTable) -> Vec<ClientRow>
 }
 
 pub fn clients_html(rows: &[ClientRow], log_enabled: bool) -> String {
+    render_clients(rows, log_enabled, None, &Config::default())
+}
+
+fn client_form(c: &mut String, editor: &Editor<'_>, row: Option<&ClientRow>, cfg: &Config) {
+    let _ = write!(c, r#"<form class="filters" method="post" action="/settings">{}"#, editor.hidden());
+    if let Some(client) = row {
+        let _ = write!(c, r#"<input type="hidden" name="ip" value="{}">"#, client.ip);
+    } else {
+        c.push_str(r#"<label>IP address<input required name="ip" placeholder="192.168.1.20"></label>"#);
+    }
+    let name = row.and_then(|r| r.name.as_deref()).unwrap_or("");
+    input(c, "Name", "name", name, "Optional");
+    let selected = if row.is_some_and(|r| cfg.no_filter_clients.contains(&r.ip)) { " selected" } else { "" };
+    let _ = write!(
+        c,
+        r#"<label>IP filtering<select name="filter"><option value="on">On</option><option value="off"{selected}>Off</option></select></label>
+        <button name="action" value="client">Save and apply</button>
+        <button name="action" value="reset">Restore from config</button></form>"#
+    );
+}
+
+pub fn render_clients(rows: &[ClientRow], log_enabled: bool, editor: Option<&Editor<'_>>, cfg: &Config) -> String {
     let mut c = String::with_capacity(4096);
     c.push_str("<section class=\"card\"><h2>Clients</h2>");
+    if !cfg.blocking_enabled {
+        c.push_str(r#"<p class="tag warn">Blocking is off for everyone. IP settings apply when blocking resumes.</p>"#);
+    }
+    if let Some(editor) = editor {
+        c.push_str("<h3>Add or update by IP</h3>");
+        client_form(&mut c, editor, None, cfg);
+        c.push_str("<p class=\"muted\">MAC exemptions still apply. Restore removes the saved name and filtering override for this IP.</p>");
+    }
     if rows.is_empty() {
         let _ = write!(
             c,
@@ -1175,6 +1269,11 @@ pub fn clients_html(rows: &[ClientRow], log_enabled: bool) -> String {
             if let Some(mac) = r.mac {
                 let _ = write!(c, "<div class=\"muted mono\">{}</div>", fmt_mac(mac));
             }
+            if let Some(editor) = editor {
+                c.push_str("<details><summary>Edit client</summary>");
+                client_form(&mut c, editor, Some(r), cfg);
+                c.push_str("</details>");
+            }
             let filtering = match r.bypass {
                 Some(why) => format!("<span class=\"tag warn\">off</span> <span class=\"muted\">{why}</span>"),
                 None => "<span class=\"tag ok\">on</span>".to_string(),
@@ -1188,7 +1287,7 @@ pub fn clients_html(rows: &[ClientRow], log_enabled: bool) -> String {
         "<p class=\"muted\">Queries are counted by the query log since the server started, from a bounded sketch of the \
          100 busiest clients (counts are approximate and quiet clients may be missing). MAC comes from the kernel ARP \
          table (IPv4, Linux only). Names come from <code>client_names</code>; filtering is off for \
-         <code>no_filter_clients</code> and <code>no_filter_macs</code>. Read-only: edit the config to change them.</p></section>",
+         <code>no_filter_clients</code> and <code>no_filter_macs</code>.</p></section>",
     );
     shell("clients", &c)
 }

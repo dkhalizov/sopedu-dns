@@ -32,6 +32,7 @@ sopedu-dns [CONFIG]          # default CONFIG: ./config.toml
 sopedu-dns --check CONFIG    # validate only
 sopedu-dns --help
 sopedu-dns --version
+sopedu-dns --hash-ui-password # read password from stdin, print an Argon2id hash
 ```
 
 With no argument the server reads `./config.toml`. Start from the commented
@@ -371,6 +372,7 @@ resolved through the host's or container's DNS.
 | `allowed_clients` | `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `::1/128`, `fc00::/7`, `fe80::/10` | CIDR list, not empty | yes |
 | `rate_limit_qps` | `0` (off) | | yes |
 | `rate_limit_burst` | `0` (equal to `rate_limit_qps`) | | yes |
+| `blocking_enabled` | `true` | global user-rule and blocklist filtering | yes |
 | `no_filter_clients` | `[]` | IP addresses | yes |
 | `no_filter_macs` | `[]` | six hex octets, one consistent separator (`:` or `-`) | yes |
 | `[client_names]` | empty | IP key, display name | yes |
@@ -419,6 +421,8 @@ RFC 2308's three-hour ceiling.
 | `persist_stats` | `true` | | yes |
 | `ui_enabled` | `true` | | restart |
 | `ui_listen` | `"127.0.0.1:9999"` | | restart |
+| `ui_editable` | `false` | requires enabled UI on loopback | restart |
+| `ui_password_hash_file` | `""` | Argon2id secret file; required in writable mode | restart |
 | `query_log_capacity` | `10000` | 0..=1000000 | restart |
 | `log_queries` | `false` | | yes |
 
@@ -1154,19 +1158,103 @@ the file at the next save.
 
 ### The listener
 
-With `ui_enabled = true` (the default), a small read-only HTTP listener binds
+With `ui_enabled = true` (the default), a small HTTP listener binds
 `ui_listen` (default `127.0.0.1:9999`). If the bind fails, startup fails; set
 `ui_enabled = false` to turn the UI off. Changing either key needs a restart.
 
-The UI has no authentication and cannot change the server's state. Keep it on
+By default the UI has no authentication and cannot change the server's state. Keep it on
 loopback and reach it with `ssh -L 9999:127.0.0.1:9999 host` on a plain host
 or `kubectl port-forward` on Kubernetes. A request whose `Host` header is a
 name instead of an IP (for example `http://myhost:9999/`) gets 403
 `forbidden host`; use the IP address or `localhost`.
 
-The UI serves `GET` and `HEAD`, and `POST` only on `/rules` (a form that is
-checked and answered, never stored). Any other path gets 404 and any other
+The UI serves `GET` and `HEAD`, and `POST` on `/rules`, `/settings`, `/login` and `/logout`.
+In read-only mode `/rules` only validates/tests; the login routes return 404.
+Any other path gets 404 and any other
 method 405.
+
+### Optional writable rules
+
+`ui_editable = false` is the default. To enable live editing, create a password
+hash with the binary (the password is read from stdin, never an argument):
+
+```sh
+umask 077
+read -rs 'UI_PASSWORD?UI password (at least 12 characters): '; echo
+printf '%s' "$UI_PASSWORD" | ./target/release/sopedu-dns --hash-ui-password > ui-password.hash
+unset UI_PASSWORD
+```
+
+The `read` command above is for zsh, the repository's development shell. With
+bash use `read -rs -p 'UI password: ' UI_PASSWORD`. Mount the generated file
+as a Kubernetes Secret or keep it in an owner-readable local file. Configure
+absolute paths, for example:
+
+```toml
+ui_enabled = true
+ui_listen = "127.0.0.1:9999"
+ui_editable = true
+ui_password_hash_file = "/run/secrets/ui-password.hash"
+state_dir = "/var/lib/sopedu-dns"
+```
+
+Writable mode requires a loopback UI address, the secret and a writable
+`state_dir`. Use SSH or `kubectl port-forward` for remote access. There is no
+TLS listener or trusted-proxy mode. `ui_editable` and the secret-file path
+require a restart; reload refuses changes to either. Replacing a hash at the
+same path also takes effect on restart, which revokes all sessions.
+`--check` reads and validates the secret and overlay without writing state.
+Hashes must be Argon2id v19 with m=19456..65536 KiB, t=2..4, p=1..4; the
+built-in hash command uses m=19456, t=2, p=1 and a random salt.
+
+All pages and `/api/*` require login in writable mode; `/app.css`, `/app.js`,
+`/healthz` and `/metrics` stay accessible. Login permits one attempt per five
+seconds across the single administrator account, and at most one Argon2
+verification runs at a time. There are at most eight sessions, expiring one
+hour after login. The HttpOnly, SameSite=Strict cookie supports loopback HTTP;
+it has no Secure attribute. Keep access within the local tunnel. Logout
+revokes the session; existing log streams end within their five-minute cap.
+
+On the dashboard, **Disable blocking** pauses user rules and downloaded
+blocklists for everyone, including CNAME target checks. **Enable blocking**
+resumes them. Rewrites, local zones and access controls still apply. Returning
+the switch to the configured value removes its override.
+
+On **Clients**, use **Edit client** or enter an IPv4 or IPv6 address. Saving
+replaces that IP’s display name and filtering setting. An empty name clears
+the label. MAC exemptions still apply. **Restore from config** removes both
+overrides for that IP. The editable clients page stays still while you type.
+
+All three controls share `state_dir/state.toml`. Changes survive restarts.
+A save from an outdated tab returns HTTP 409. Reload before editing again.
+
+On `/rules`, **Validate** previews normalized rules and line errors.
+**Save and apply** validates again, saves `state_dir/state.toml` and publishes
+one immutable rules generation. A saved list replaces base `user_rules`;
+an empty saved list clears them. **Restore base rules** removes the
+replacement and preserves other overrides. Other configuration,
+including rewrites and blocklist URLs, is still managed in the base file.
+
+All authenticated POSTs need a session CSRF token as well as the existing
+same-origin checks. Stale forms return 409 and retain their old revision;
+review current rules in a new tab before resubmitting. Invalid rules return
+422 with the submitted text and line errors. Failed writes preserve active
+rules and the previous file. Saving rules requires readable cached bodies for every
+configured blocklist, so it cannot silently drop an unavailable list.
+
+The overlay is strictly parsed and capped at 64 KiB. Invalid overlays fail
+startup/`--check`; a reload keeps the previous runtime. Read-only mode ignores
+the overlay. The file is atomically replaced using a private, fsynced temp
+file (0600 on Unix); a new state directory is 0700. A directory-fsync failure
+after rename logs `ui_state_directory_sync_failed` and still applies the
+committed rules; power-loss durability then depends on the filesystem. Use
+one process per state directory; it is not a multi-writer database.
+
+Edits, rendering, source scans and password verification run in bounded
+blocking jobs outside Tokio DNS workers. Reloads and saves serialize only on
+the control plane. DNS requests keep their existing runtime snapshot, cache,
+upstream state and limiters. No edit-related lock, file access or auth check
+is added to DNS processing.
 
 #### Connection limits
 
@@ -1202,8 +1290,9 @@ blocked row names the list that blocked it (`user rules` for inline rules).
 The matcher keeps hashes and no rule text, so the list is the most precise
 origin it can give.
 
-`/rules` holds the rule tester, the rule editor and the rewrites. It is
-read-only, and the config stays the source of truth (GitOps).
+`/rules` holds the rule tester, the rule editor and the rewrites. By default
+it validates without saving (GitOps). With `ui_editable`, user rules can be
+saved to the overlay as described above; rewrites remain read-only.
 
 - "Test a domain" (`POST name`, `qtype`, optional `client`) shows what the
   server would answer for a name, a type and a client IP. You get one verdict
@@ -1237,16 +1326,14 @@ read-only, and the config stays the source of truth (GitOps).
   the blocklist parser. It lists errors with 1-based line numbers and a reason
   (unsupported modifier, missing `^`, invalid domain, ...), then the
   normalized rules and a `user_rules = [...]` block, each with a copy button
-  for the ConfigMap. The form starts with the current `user_rules`. Nothing is
-  saved or applied.
+  for the ConfigMap. The form starts with the current `user_rules`. Validation alone saves nothing.
 - "Rewrites" shows the `[rewrites]` table with a copy button per row.
 
 `/clients` lists known clients from the query log's client sketch (the
 busiest 100, approximate counts since start), `no_filter_clients`,
 `client_names` (IP keys), and neighbours whose ARP MAC is in
 `no_filter_macs`. Columns are address, name, MAC (kernel ARP table, IPv4,
-Linux), whether filtering is on, and queries. The page re-fetches itself
-every 5 s.
+Linux), whether filtering is on, and queries. In read-only mode the page refreshes every 5 s.
 
 `GET /api/dashboard`, `GET /api/log?client=&q=&result=&qtype=&limit=` (limit
 1..=1000, default 200) and `GET /api/log/stream` (same filters) return the

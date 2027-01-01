@@ -23,5 +23,6 @@ pub mod stats;
 pub mod stats_store;
 pub mod tls;
 pub mod ui;
+pub mod ui_control;
 pub mod upstream;
 pub mod wire;

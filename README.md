@@ -187,15 +187,17 @@ Other ways to run it:
 - [Kubernetes](docs/configuration.md#kubernetes): two replicas, one per node
 - From source: `cargo install --locked sopedu-dns`
 
-The dashboard listens on `127.0.0.1:9999` and has no login, so keep it on
-loopback and reach it with `ssh -L 9999:127.0.0.1:9999 <host>`.
+The dashboard defaults to read-only access on `127.0.0.1:9999`. Reach it
+with `ssh -L 9999:127.0.0.1:9999 <host>`. Enable the
+[authenticated editor](docs/configuration.md#optional-writable-rules) to
+toggle blocking, name clients, change filtering by IP and save user rules.
+Changes apply immediately and survive restarts.
 
 ## What it leaves out
 
 sopedu-dns doesn't recurse, validate DNSSEC (it passes
 DNSSEC records through to clients that do), serve DoH or DoT to clients, or
-hand out DHCP leases. The web UI is read-only: the config file is the
-source of truth. If you want an all-in-one network tool, Pi-hole and
+hand out DHCP leases. If you want an all-in-one network tool, Pi-hole and
 AdGuard Home are a better fit.
 
 ## How it was built

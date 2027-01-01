@@ -110,7 +110,7 @@ pub enum DnssecMode {
 /// `upstream_source_ports_exclude`. Unbound and PowerDNS use the same range.
 pub const SOURCE_PORTS: std::ops::RangeInclusive<u16> = 1024..=65535;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// One address, or an array of up to [`MAX_LISTEN`]; each gets its own UDP
@@ -138,10 +138,15 @@ pub struct Config {
     /// blocked (CNAME cloaking), unless the queried name is itself allowed or
     /// the client is exempt from filtering.
     pub block_cname_targets: bool,
+    /// Global switch for user rules and downloaded blocklists.
+    pub blocking_enabled: bool,
     pub rewrites: HashMap<String, IpAddr>,
     pub cache_bytes: usize,
     pub ui_enabled: bool,
     pub ui_listen: SocketAddr,
+    /// Optional local authenticated rule editor. Listener/auth changes need a restart.
+    pub ui_editable: bool,
+    pub ui_password_hash_file: PathBuf,
     /// RFC 8767 §5 client response timer: how long a stale hit waits for its
     /// refresh before the stale copy answers (default 1800 ms, the RFC's
     /// recommendation). 0 answers from expired data at once, like AdGuard
@@ -266,9 +271,12 @@ impl Default for Config {
             user_rules: Vec::new(),
             no_filter_clients: Vec::new(),
             block_cname_targets: true,
+            blocking_enabled: true,
             rewrites: HashMap::new(),
             cache_bytes: 4_194_304,
             ui_enabled: true,
+            ui_editable: false,
+            ui_password_hash_file: PathBuf::new(),
             ui_listen: "127.0.0.1:9999".parse().unwrap(),
             serve_stale_client_timeout_ms: 1800,
             prefetch: true,
@@ -341,6 +349,13 @@ fn parse_source_port_range(entry: &str) -> Option<(u16, u16)> {
 impl Config {
     /// Reads, parses and validates a configuration file.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
+        let mut config = Self::load_base(path)?;
+        crate::ui_control::apply_overlay(&mut config)?;
+        Ok(config)
+    }
+
+    /// Operator configuration without the optional UI replacement.
+    pub fn load_base(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let mut config: Self = toml::from_str(&text).map_err(|e| describe_toml_error(&text, &e))?;
@@ -362,6 +377,12 @@ impl Config {
     /// Checks bounds and normalizes rewrite keys. Every error keeps the
     /// previous configuration valid because callers only swap after success.
     pub fn validate(&mut self) -> Result<(), String> {
+        if self.ui_editable {
+            if !self.ui_enabled || !self.ui_listen.ip().is_loopback() {
+                return Err("ui_editable requires ui_enabled and a loopback ui_listen".into());
+            }
+            crate::ui_control::read_password_hash(&self.ui_password_hash_file)?;
+        }
         if self.listen.is_empty() || self.listen.len() > MAX_LISTEN {
             return Err(format!("listen must have 1..={MAX_LISTEN} addresses"));
         }
