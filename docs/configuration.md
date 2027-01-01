@@ -196,7 +196,7 @@ Save this as `compose.yaml`, with your `config.toml` next to it (keep
 ```yaml
 services:
   sopedu-dns:
-    image: ghcr.io/dkhalizov/sopedu-dns:1.1.0
+    image: ghcr.io/dkhalizov/sopedu-dns:1.2.0
     network_mode: host
     user: "0"
     cap_drop: [ALL]

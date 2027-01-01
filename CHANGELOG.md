@@ -6,6 +6,24 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.2.0] - 2027-01-02
+
+### Added
+
+- Switch blocking on or off for all clients from the dashboard or with
+  `blocking_enabled`. Rewrites and local zones continue to work.
+- Validate, save, clear and restore user rules from the Rules page. Name
+  clients and change filtering by IP from the Clients page.
+- Enable the authenticated editor with `ui_editable = true`, a loopback
+  listener, an Argon2id password hash and writable storage. Generate the
+  hash with `sopedu-dns --hash-ui-password`. Edits apply immediately and
+  persist in `state_dir/state.toml`. The UI defaults to read-only.
+
+### Changed
+
+- Updated locked dependencies for the server, fuzz targets and benchmark
+  upstream to address dependency advisories and yanked versions.
+
 ## [1.1.0] - 2026-11-10
 
 ### Added
