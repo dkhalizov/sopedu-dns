@@ -19,12 +19,16 @@ listen = "127.0.0.1:15353"
 # Changing the list needs a restart.
 # listen = ["192.168.1.11:53", "[2001:db8::11]:53"]
 
-# Web UI, /healthz and /metrics. Read-only with no login: keep it on loopback
+# Web UI, /healthz and /metrics. Read-only by default: keep it on loopback
 # or set ui_enabled = false. Answers only when the Host header is an IP
 # address or "localhost" (http://127.0.0.1:9999/ works, http://myhost:9999/
 # does not).
 ui_enabled = true
 ui_listen = "127.0.0.1:9999"
+# Opt-in authenticated rule, client and blocking controls, loopback only. Requires a writable
+# state_dir and an Argon2id secret file. See docs/configuration.md, section 15.
+ui_editable = false
+# ui_password_hash_file = "/run/secrets/ui-password.hash"
 
 # DNS-over-HTTPS upstreams, raced against each other. https:// URLs only.
 # An IP address in the URL needs no bootstrap DNS lookup.
@@ -57,6 +61,9 @@ blocklists = [
   "https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt",
 ]
 refresh_hours = 24
+
+# Set false to disable user rules and blocklists for all clients. Rewrites still apply.
+blocking_enabled = true
 
 # Extra rules in list syntax. "||ads.example^" blocks a name and its
 # subdomains. "@@||ok.example^$important" allows it even if a list blocks it.

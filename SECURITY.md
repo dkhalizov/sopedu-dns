@@ -167,6 +167,14 @@ targets (`fuzz/`) and property tests.
 
 ## Hardening checklist for operators
 
+The optional writable UI (`ui_editable`) is restricted to loopback. Use a
+local tunnel, an owner-readable Argon2id secret and a private writable state
+directory. It uses bounded expiring sessions, HttpOnly/SameSite cookies,
+CSRF tokens and same-origin POST checks. Restart after rotating the secret
+to revoke sessions. Read-only mode remains unauthenticated by default.
+See [UI configuration](docs/configuration.md#optional-writable-rules) for
+session limits, cookie transport and persistence details.
+
 - Keep `allowed_clients` as narrow as your network allows. Never expose port
   53 to the internet with `0.0.0.0/0`.
 - Prefer DoH upstreams. Plain fallbacks (off by default) are only as

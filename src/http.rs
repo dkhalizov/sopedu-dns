@@ -1,12 +1,12 @@
-//! Read-only HTTP/1 listener for the UI, `/healthz` and `/metrics`.
+//! Bounded HTTP/1 listener for the UI, `/healthz` and `/metrics`.
 //!
 //! It shares the DNS runtime but cannot slow it: connections are capped in
 //! total and per client host, each one has a header-read (and idle) timeout
 //! and a hard lifetime, a few reserved connections keep `/healthz` and
 //! `/metrics` answerable when the pool is full, request headers are
-//! bounded, and a handler is a short synchronous function. GET and HEAD are
-//! served; POST only on [`POST_PATHS`], where it carries a form to validate and
-//! changes nothing: its body is bounded by [`MAX_BODY`] and read under the
+//! bounded, and handlers run as separately bounded blocking jobs. GET and HEAD
+//! are served; POST only on [`POST_PATHS`], with authorization and CSRF for
+//! mutations enforced by the control-plane router. Bodies are bounded by [`MAX_BODY`] and read under the
 //! header timeout, and a POST that is not same-origin (`Sec-Fetch-Site` /
 //! `Origin`) is refused before any handler runs. No other body is read. A handler may return a
 //! bounded channel instead of a body (Server-Sent Events): the connection then
@@ -80,7 +80,7 @@ const STREAM_CONNECTION_LIFETIME: Duration = Duration::from_secs(330);
 /// Largest accepted POST body in bytes.
 pub const MAX_BODY: usize = 64 * 1024;
 /// The only paths that take POST; every other path answers POST with 405.
-pub const POST_PATHS: &[&str] = &["/rules"];
+pub const POST_PATHS: &[&str] = &["/rules", "/login", "/logout", "/settings"];
 
 /// What a handler sees of a request.
 pub struct Req<'a> {
@@ -94,6 +94,7 @@ pub struct Req<'a> {
     pub post: bool,
     /// The POST body (empty otherwise).
     pub body: &'a [u8],
+    pub cookie: Option<&'a str>,
 }
 
 /// A routed response: a text body, or a stream of chunks that ends when the
@@ -103,11 +104,13 @@ pub struct Reply {
     pub content_type: &'static str,
     pub body: Cow<'static, str>,
     pub stream: Option<mpsc::Receiver<Bytes>>,
+    pub cookie: Option<String>,
+    pub location: Option<&'static str>,
 }
 
 impl Reply {
     pub fn new(status: u16, content_type: &'static str, body: impl Into<Cow<'static, str>>) -> Self {
-        Self { status, content_type, body: body.into(), stream: None }
+        Self { status, content_type, body: body.into(), stream: None, cookie: None, location: None }
     }
 }
 
@@ -144,6 +147,10 @@ where
     let probe_permits = Arc::new(Semaphore::new(PROBE_CONNECTIONS));
     let clients = Arc::new(PerClient::default());
     let probe_clients = Arc::new(PerClient::default());
+    // Owned by jobs, rather than connections: disconnecting or exceeding a
+    // connection lifetime must not allow unbounded detached blocking work.
+    let jobs = Arc::new(Semaphore::new(total));
+    let probe_jobs = Arc::new(Semaphore::new(PROBE_CONNECTIONS));
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
@@ -176,13 +183,15 @@ where
                 };
                 let probe_only = slot.is_none();
                 let route = route.clone();
+                let (jobs, probe_jobs) = (jobs.clone(), probe_jobs.clone());
                 connections.spawn(async move {
                     let _held = (permit, slot, probe_slot);
                     let streaming = Arc::new(AtomicBool::new(false));
                     let flag = streaming.clone();
                     let service = service_fn(move |request: Request<Incoming>| {
                         let (route, flag) = (route.clone(), flag.clone());
-                        async move { Ok::<_, Infallible>(respond(&*route, request, &flag, probe_only).await) }
+                        let (jobs, probe_jobs) = (jobs.clone(), probe_jobs.clone());
+                        async move { Ok::<_, Infallible>(respond(route, request, &flag, probe_only, jobs, probe_jobs).await) }
                     });
                     let connection = http1::Builder::new()
                         .timer(TokioTimer::new())
@@ -235,11 +244,13 @@ fn same_origin(headers: &HeaderMap) -> bool {
     }
 }
 
-async fn respond<F: Fn(&Req<'_>) -> Option<Reply>>(
-    route: &F,
+async fn respond<F: Fn(&Req<'_>) -> Option<Reply> + Send + Sync + 'static>(
+    route: Arc<F>,
     request: Request<Incoming>,
     streaming: &AtomicBool,
     probe_only: bool,
+    jobs: Arc<Semaphore>,
+    probe_jobs: Arc<Semaphore>,
 ) -> Response<ReplyBody> {
     let mut response = Response::new(Either::Left(Full::default()));
     let headers = response.headers_mut();
@@ -314,19 +325,39 @@ async fn respond<F: Fn(&Req<'_>) -> Option<Reply>>(
             }
         }
     }
-    let req = Req {
-        path: parts.uri.path(),
-        query: parts.uri.query().unwrap_or(""),
-        host: parts.headers.get(HOST).and_then(|host| host.to_str().ok()),
-        post,
-        body: &bytes,
+    // Rendering, rule scans, password verification and durable writes must
+    // never occupy a Tokio DNS worker. HTTP connection bounds also bound the
+    // number of these blocking jobs, including a disconnected requester.
+    let jobs = if PROBE_PATHS.contains(&parts.uri.path()) { probe_jobs } else { jobs };
+    let Ok(job) = jobs.try_acquire_owned() else {
+        error(&mut response, StatusCode::SERVICE_UNAVAILABLE, "UI busy; retry shortly\n");
+        return response;
     };
-    match route(&req) {
+    let reply = tokio::task::spawn_blocking(move || {
+        let _job = job;
+        let req = Req {
+            path: parts.uri.path(),
+            query: parts.uri.query().unwrap_or(""),
+            host: parts.headers.get(HOST).and_then(|host| host.to_str().ok()),
+            cookie: parts.headers.get("cookie").and_then(|cookie| cookie.to_str().ok()),
+            post,
+            body: &bytes,
+        };
+        route(&req)
+    })
+    .await;
+    match reply {
         // hyper drops the body of a HEAD response and keeps its length. A
         // dropped stream receiver ends its producer at once.
-        Some(reply) => {
+        Ok(Some(reply)) => {
             *response.status_mut() = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             response.headers_mut().insert(CONTENT_TYPE, reply.content_type.parse().expect("static header"));
+            if let Some(cookie) = reply.cookie {
+                response.headers_mut().insert("set-cookie", cookie.parse().expect("generated cookie"));
+            }
+            if let Some(location) = reply.location {
+                response.headers_mut().insert("location", location.parse().expect("static location"));
+            }
             *response.body_mut() = match reply.stream {
                 Some(chunks) => {
                     streaming.store(true, Relaxed);
@@ -338,7 +369,8 @@ async fn respond<F: Fn(&Req<'_>) -> Option<Reply>>(
                 })),
             };
         }
-        None => error(&mut response, StatusCode::NOT_FOUND, "not found\n"),
+        Ok(None) => error(&mut response, StatusCode::NOT_FOUND, "not found\n"),
+        Err(_) => error(&mut response, StatusCode::INTERNAL_SERVER_ERROR, "UI operation failed\n"),
     }
     response
 }
@@ -415,6 +447,32 @@ mod tests {
         assert_eq!(get(addr, "/healthz").await, Some(200), "the readiness probe is not locked out");
         assert_eq!(get(addr, "/metrics").await, Some(200));
         assert_eq!(get(addr, "/page").await, Some(503), "other pages wait for a slot");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn blocking_work_is_bounded_after_disconnect_and_has_a_separate_probe_budget() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let signal = started.clone();
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
+        let route = move |req: &Req<'_>| {
+            if req.path == "/hang" {
+                signal.notify_one();
+                let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            }
+            Some(Reply::new(200, "text/plain", "ok"))
+        };
+        let server = tokio::spawn(serve_limited(listener, route, 1, 4));
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"GET /hang HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+        timeout(Duration::from_secs(2), started.notified()).await.unwrap();
+        drop(client);
+        assert_eq!(get(addr, "/page").await, Some(503));
+        assert_eq!(get(addr, "/healthz").await, Some(200), "a blocked UI job cannot hold the probe job budget");
+        release.send(()).unwrap();
         server.abort();
     }
 

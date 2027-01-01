@@ -17,7 +17,7 @@ use sopedu_dns::{
     ratelimit::{self, PerClient},
     reverse, rules,
     stats::{self, Outcome},
-    stats_store, ui,
+    stats_store, ui, ui_control,
     upstream::UpstreamPool,
     wire,
 };
@@ -142,6 +142,11 @@ struct Runtime {
 }
 
 impl Runtime {
+    fn bypasses_filter(&self, ip: IpAddr) -> bool {
+        !self.cfg.blocking_enabled
+            || self.macs.is_no_filter(ip, &self.cfg.no_filter_clients, &self.cfg.no_filter_mac_addrs)
+    }
+
     /// Test helper: one generation with a fresh ARP table, cache and
     /// single-flight map.
     #[cfg(test)]
@@ -254,9 +259,247 @@ struct Server {
     refresh_now: Notify,
     /// The current upstream probe loop. A reload aborts the previous one.
     probe: Mutex<Option<JoinHandle<()>>>,
+    /// Control plane only; never acquired by DNS processing.
+    config_gate: tokio::sync::Mutex<()>,
+    edit_revision: AtomicU64,
 }
 
 impl Server {
+    /// Authenticated option-B routes, executed on the bounded HTTP blocking
+    /// pool. Sessions and configuration gates are entirely control-plane.
+    fn editable_route(&self, req: &http::Req<'_>, auth: &ui_control::Auth, path: &Path) -> Option<http::Reply> {
+        if matches!(req.path, "/healthz" | "/metrics") {
+            return self.route(req);
+        }
+        if !ui::host_ok(req.host) {
+            return Some(http::Reply::new(403, ui::HTML, "Forbidden host"));
+        }
+        if matches!(req.path, "/app.css" | "/app.js") {
+            return self.route(req);
+        }
+        let body = String::from_utf8_lossy(req.body);
+        let field = |name| querylog::param(&body, name);
+        if req.path == "/login" {
+            return Some(if req.post {
+                auth.login(&field("password").unwrap_or_default())
+            } else {
+                http::Reply::new(200, ui::HTML, ui_control::login_page(""))
+            });
+        }
+        let Some(csrf) = auth.csrf(req.cookie) else {
+            return Some(if req.post || req.path.starts_with("/api/") {
+                http::Reply::new(401, ui::HTML, ui_control::login_page("Log in to continue."))
+            } else {
+                ui_control::redirect("/login")
+            });
+        };
+        if req.post && field("csrf").as_deref() != Some(&csrf) {
+            return Some(http::Reply::new(403, ui::HTML, "Invalid CSRF token; reload the page."));
+        }
+        if req.path == "/logout" {
+            return Some(if req.post { auth.logout(&csrf) } else { ui_control::redirect("/rules") });
+        }
+        if !matches!(req.path, "/" | "/rules" | "/clients" | "/settings") {
+            return self.route(req);
+        }
+        let _control = self.config_gate.blocking_lock();
+        let current = self.edit_revision.load(Ordering::Relaxed);
+        if req.path == "/settings" {
+            if !req.post {
+                return None;
+            }
+            if field("revision").and_then(|v| v.parse().ok()) != Some(current) {
+                return Some(http::Reply::new(409, ui::HTML, "Settings changed. Reload the page before saving."));
+            }
+            let result = self.save_settings(path, &body);
+            return Some(match result {
+                Ok(page) => ui_control::redirect(page),
+                Err((status, message)) => http::Reply::new(status, ui::HTML, ui::esc(&message)),
+            });
+        }
+        if req.path != "/rules" {
+            let editor = ui::Editor { csrf: &csrf, revision: current, overlay: false, message: "" };
+            return self.ui(req, Some(&editor));
+        }
+        let mut status = 200;
+        let mut message = String::new();
+        let mut applied = false;
+        if req.post {
+            match field("action").as_deref() {
+                Some("save" | "restore") => {
+                    let revision = field("revision").and_then(|value| value.parse::<u64>().ok());
+                    if revision != Some(self.edit_revision.load(Ordering::Relaxed)) {
+                        status = 409;
+                        message = "Rules or configuration changed. Review the current rules in a new tab before saving again.".into();
+                    } else {
+                        let restore = field("action").as_deref() == Some("restore");
+                        let text = field("rules").unwrap_or_default();
+                        let validation = ui::validate_rules(&text);
+                        if !restore
+                            && (field("rules").is_none()
+                                || text.len() > 16000
+                                || validation.cut
+                                || validation.error_count != 0)
+                        {
+                            status = 422;
+                            message = "Nothing saved. Fix the rule errors below (maximum 16000 bytes).".into();
+                        } else {
+                            let replacement = (!restore).then_some(validation.rules);
+                            match self.save_rules(path, replacement) {
+                                Ok(()) => {
+                                    applied = true;
+                                    message = if restore {
+                                        "Base rules restored and applied."
+                                    } else {
+                                        "Rules saved and applied."
+                                    }
+                                    .into();
+                                }
+                                Err((code, error)) => {
+                                    status = code;
+                                    message = error;
+                                }
+                            }
+                        }
+                    }
+                }
+                Some("validate") if field("revision").and_then(|v| v.parse().ok()) != Some(current) => {
+                    status = 409;
+                    message = "Settings changed. Review the current rules in a new tab.".into();
+                }
+                Some("validate") | None => {}
+                _ => {
+                    status = 400;
+                    message = "Unknown rule action; nothing saved.".into();
+                }
+            }
+        }
+        let runtime = self.runtime();
+        let overlay = match ui_control::read_overlay(&runtime.cfg) {
+            Ok(overlay) => overlay.user_rules.is_some(),
+            Err(_) => {
+                status = 500;
+                message = "Cannot read saved state; active rules remain unchanged.".into();
+                false
+            }
+        };
+        // Keep a stale form stale; a second click must not silently turn it
+        // into an authorized overwrite of the intervening edit.
+        let revision = if status == 409 {
+            field("revision").and_then(|s| s.parse().ok()).unwrap_or(u64::MAX)
+        } else {
+            self.edit_revision.load(Ordering::Relaxed)
+        };
+        if !runtime.cfg.blocking_enabled {
+            if !message.is_empty() {
+                message.push(' ');
+            }
+            message.push_str("Blocking is off. Enable it on the dashboard to enforce rules.");
+        }
+        let editor = ui::Editor { csrf: &csrf, revision, overlay, message: &message };
+        let rendered_req = http::Req { post: req.post && !applied, ..*req };
+        Some(http::Reply::new(status, ui::HTML, rules_page(&runtime, &rendered_req, Some(&editor))))
+    }
+
+    /// Caller holds config_gate. Build the new generation before committing
+    /// the overlay. No asynchronous gap between disk commit and publication.
+    fn save_rules(&self, path: &Path, replacement: Option<Vec<String>>) -> std::result::Result<(), (u16, String)> {
+        let (base, mut overlay) = self.checked_overlay(path)?;
+        overlay.user_rules = replacement;
+        self.commit_overlay(base, overlay, true)
+    }
+
+    fn save_settings(&self, path: &Path, body: &str) -> std::result::Result<&'static str, (u16, String)> {
+        let field = |key| querylog::param(body, key).ok_or_else(|| (422, "Missing setting.".to_string()));
+        let (base, mut overlay) = self.checked_overlay(path)?;
+        let action = field("action")?;
+        let page = match action.as_str() {
+            "enable" | "disable" => {
+                let enabled = action == "enable";
+                overlay.blocking_enabled = (enabled != base.blocking_enabled).then_some(enabled);
+                "/"
+            }
+            "client" | "reset" => {
+                let ip: IpAddr =
+                    field("ip")?.trim().parse().map_err(|_| (422, "Enter an IPv4 or IPv6 address.".to_string()))?;
+                if action == "reset" {
+                    overlay.clients.remove(&ip);
+                } else {
+                    let name = field("name")?.trim().to_owned();
+                    let bypass = match field("filter")?.as_str() {
+                        "on" => false,
+                        "off" => true,
+                        _ => return Err((422, "Select a filtering mode.".into())),
+                    };
+                    overlay.clients.insert(ip, ui_control::Client { name, bypass });
+                }
+                "/clients"
+            }
+            _ => return Err((400, "Unknown setting.".into())),
+        };
+        self.commit_overlay(base, overlay, false)?;
+        Ok(page)
+    }
+
+    fn checked_overlay(&self, path: &Path) -> std::result::Result<(Config, ui_control::Overlay), (u16, String)> {
+        let old = self.runtime();
+        let base =
+            Config::load_base(path).map_err(|_| (409, "Base configuration is invalid; nothing saved.".to_string()))?;
+        let mut disk = base.clone();
+        let overlay = ui_control::read_overlay(&disk).map_err(|_| (409, "Cannot read saved settings.".to_string()))?;
+        overlay.apply(&mut disk).map_err(|e| (409, e))?;
+        if !disk.ui_editable
+            || !same_list_config(&disk, &old.cfg)
+            || disk.client_names != old.cfg.client_names
+            || disk.no_filter_clients != old.cfg.no_filter_clients
+            || disk.blocking_enabled != old.cfg.blocking_enabled
+        {
+            return Err((409, "Settings changed. Reload before saving.".into()));
+        }
+        Ok((base, overlay))
+    }
+
+    fn commit_overlay(
+        &self,
+        base: Config,
+        overlay: ui_control::Overlay,
+        rebuild: bool,
+    ) -> std::result::Result<(), (u16, String)> {
+        let old = self.runtime();
+        let mut cfg = (*old.cfg).clone();
+        cfg.user_rules.clone_from(&base.user_rules);
+        cfg.client_names.clone_from(&base.client_names);
+        cfg.no_filter_clients.clone_from(&base.no_filter_clients);
+        cfg.blocking_enabled = base.blocking_enabled;
+        overlay.apply(&mut cfg).map_err(|e| (422, e))?;
+        cfg.validate().map_err(|_| (422, "Invalid settings.".to_string()))?;
+        let mut next = (*old).clone();
+        if rebuild {
+            let lists = ListManager::new(
+                lists::client_builder().build().map_err(|_| (500, "Cannot prepare rules.".into()))?,
+                &cfg,
+            );
+            let cached = lists.load_cached();
+            if cached.statuses.iter().any(|s| !s.used_cache) {
+                return Err((
+                    503,
+                    "A blocklist cache is unavailable; nothing saved. Retry after lists refresh.".into(),
+                ));
+            }
+            next.rules = Arc::new(cached.rules);
+            next.list_status = Arc::new(cached.statuses);
+            next.lists = Arc::new(lists);
+        }
+        next.cfg = Arc::new(cfg);
+        ui_control::persist(&next.cfg, &overlay).map_err(|error| (500, error))?;
+        // Old refreshes see a changed user_rules config and cannot undo this
+        // generation. In-flight DNS work retains its old immutable snapshot.
+        self.publish(next, rebuild);
+        self.edit_revision.fetch_add(1, Ordering::Relaxed);
+        log::log("info", "ui_settings_applied", &[]);
+        Ok(())
+    }
+
     fn runtime(&self) -> Arc<Runtime> {
         self.runtime.load_full()
     }
@@ -288,14 +531,14 @@ impl Server {
                 if !ui::host_ok(req.host) {
                     return Some(http::Reply::new(403, TEXT, "forbidden host\n"));
                 }
-                self.ui(req)
+                self.ui(req, None)
             }
             _ => None,
         }
     }
 
-    /// The read-only pages and their JSON.
-    fn ui(&self, req: &http::Req<'_>) -> Option<http::Reply> {
+    /// Pages and JSON shared by both UI modes.
+    fn ui(&self, req: &http::Req<'_>, editor: Option<&ui::Editor<'_>>) -> Option<http::Reply> {
         let runtime = self.runtime();
         let log = querylog::get_or_disabled();
         let lists: &[SourceStatus] = &runtime.list_status;
@@ -307,9 +550,9 @@ impl Server {
             "/api/log/stream" => ui::stream(log, runtime.list_status.clone(), req.query),
             "/clients" => {
                 let rows = ui::clients_rows(&log.top_clients(), &runtime.cfg, &runtime.macs);
-                http::Reply::new(200, ui::HTML, ui::clients_html(&rows, log.enabled()))
+                http::Reply::new(200, ui::HTML, ui::render_clients(&rows, log.enabled(), editor, &runtime.cfg))
             }
-            "/rules" => http::Reply::new(200, ui::HTML, rules_page(&runtime, req)),
+            "/rules" => http::Reply::new(200, ui::HTML, rules_page(&runtime, req, None)),
             path => {
                 let upstreams = runtime.upstreams.health();
                 let snapshot = stats::global().snapshot();
@@ -322,7 +565,7 @@ impl Server {
                     plain_fallback: snapshot.plain_fallback,
                 };
                 if path == "/" {
-                    http::Reply::new(200, ui::HTML, ui::dashboard_html(&dash))
+                    http::Reply::new(200, ui::HTML, ui::render_dashboard(&dash, editor, runtime.cfg.blocking_enabled))
                 } else {
                     http::Reply::new(200, ui::JSON, ui::dashboard_json(&dash))
                 }
@@ -399,7 +642,7 @@ impl Server {
 /// `/rules`: the page, plus the result of a POSTed form. The tester form posts
 /// `name`, `qtype` and `client`; the editor posts `rules`. Neither changes
 /// anything.
-fn rules_page(runtime: &Runtime, req: &http::Req<'_>) -> String {
+fn rules_page(runtime: &Runtime, req: &http::Req<'_>, editor: Option<&ui::Editor<'_>>) -> String {
     let mut rewrites: Vec<_> = runtime.cfg.rewrites.iter().map(|(name, ip)| (name.as_str(), *ip)).collect();
     rewrites.sort_unstable();
     let mut page = ui::RulesPage {
@@ -424,7 +667,10 @@ fn rules_page(runtime: &Runtime, req: &http::Req<'_>) -> String {
             page.tested = Some(runtime.test_domain(&page.form));
         }
     }
-    ui::rules_page(&page)
+    match editor {
+        Some(editor) => ui::editable_rules_page(&page, editor),
+        None => ui::rules_page(&page),
+    }
 }
 /// Prometheus label value escaping.
 fn label(value: &str) -> String {
@@ -760,7 +1006,7 @@ impl Runtime {
         if let Some(answer) = special_use_answer(&self.cfg, q, &name, is_in) {
             return Some(Local { stage: Stage::SpecialUse, answer });
         }
-        if !self.macs.is_no_filter(ip, &self.cfg.no_filter_clients, &self.cfg.no_filter_mac_addrs) {
+        if !self.bypasses_filter(ip) {
             // `decision` scans exactly like `blocked` and also says which
             // list decided; the query log shows it.
             let decision = self.rules.decision(&name);
@@ -899,8 +1145,9 @@ impl Runtime {
             None
         };
         t.notes.push(match client {
+            _ if !self.cfg.blocking_enabled => "Blocking is off for all clients.".to_string(),
             None => "No client given: filtering applies.".to_string(),
-            Some(ip) if self.macs.is_no_filter(ip, &self.cfg.no_filter_clients, &self.cfg.no_filter_mac_addrs) => {
+            Some(ip) if self.bypasses_filter(ip) => {
                 format!(
                     "{ip} is exempt from filtering (no_filter_clients or no_filter_macs): blocklist rules are skipped."
                 )
@@ -925,10 +1172,12 @@ impl Runtime {
             t.answer = "from the cache or an upstream".to_string();
             t.detail =
                 "No local policy answers this name, so the query goes to the cache and then the upstreams.".to_string();
-            if self.cfg.block_cname_targets {
+            if self.cfg.block_cname_targets && !self.bypasses_filter(ip) {
                 t.notes.push("An upstream CNAME to a blocked name would also be blocked.".to_string());
             }
-            if blocking_rule {
+            if blocking_rule && !self.cfg.blocking_enabled {
+                t.notes.push("A blocking rule matches but global blocking is off.".into());
+            } else if blocking_rule {
                 t.notes.push("A blocking rule matches, but this client is exempt from filtering.".to_string());
             } else if !t.rows.is_empty() {
                 t.notes.push("Rules match the name, but none of them blocks it.".to_string());
@@ -1387,9 +1636,7 @@ impl Runtime {
             // records in other sections keeps the parsed path, which decides
             // whether hickory can read them at all.
             let decision = self.rules.decision_bytes(name);
-            if decision.blocked
-                && !self.macs.is_no_filter(ip, &self.cfg.no_filter_clients, &self.cfg.no_filter_mac_addrs)
-            {
+            if decision.blocked && !self.bypasses_filter(ip) {
                 if special_use_name(&self.cfg, name) || view.has_answer_or_authority || view.has_non_opt_additional {
                     return InlineHit::Slow;
                 }
@@ -1551,7 +1798,7 @@ impl Runtime {
     /// `q` is the parsed query when the caller has one; the wire-only stale
     /// path parses it here, and only for a block.
     fn cname_reply(&self, raw: &[u8], q: Option<&Message>, ip: IpAddr) -> Option<Vec<u8>> {
-        if self.macs.is_no_filter(ip, &self.cfg.no_filter_clients, &self.cfg.no_filter_mac_addrs) {
+        if self.bypasses_filter(ip) {
             return None;
         }
         let parsed;
@@ -2021,6 +2268,7 @@ impl Server {
     /// Parse and validation errors leave the old generation untouched, so a
     /// failed reload never makes the server unready.
     async fn reload(&self, path: &Path) {
+        let _control = self.config_gate.lock().await;
         let old = self.runtime.load_full();
         // Config parsing and the cached-list scan are blocking file work; keep
         // them off the two-worker runtime.
@@ -2040,6 +2288,14 @@ impl Server {
                 return;
             }
         };
+        if cfg.ui_editable != old.cfg.ui_editable || cfg.ui_password_hash_file != old.cfg.ui_password_hash_file {
+            log::log(
+                "warn",
+                "config_reload_failed",
+                &[("error", "UI editing/authentication settings require restart".into())],
+            );
+            return;
+        }
         for (field, changed, old_value, new_value) in [
             ("listen", cfg.listen != old.cfg.listen, join_addrs(&old.cfg.listen), join_addrs(&cfg.listen)),
             ("ui_listen", cfg.ui_listen != old.cfg.ui_listen, old.cfg.ui_listen.to_string(), cfg.ui_listen.to_string()),
@@ -2221,6 +2477,7 @@ impl Server {
             next.rate = old.rate.clone();
         }
         let runtime = self.publish(next, lists_changed);
+        self.edit_revision.fetch_add(1, Ordering::Relaxed);
         let probe = runtime.upstreams.spawn_probes();
         let previous_probe = self.probe.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).replace(probe);
         if let Some(previous_probe) = previous_probe {
@@ -3591,6 +3848,15 @@ fn main() -> Result<()> {
             println!("sopedu-dns {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
+        Some("--hash-ui-password") => {
+            use std::io::Read;
+            let mut password = String::new();
+            std::io::stdin().take(1026).read_to_string(&mut password)?;
+            let password = password.strip_suffix('\n').unwrap_or(&password);
+            let password = password.strip_suffix('\r').unwrap_or(password);
+            println!("{}", ui_control::hash_password(password)?);
+            return Ok(());
+        }
         Some(flag) if flag.starts_with('-') && flag != "--check" => {
             eprintln!("unknown option {flag}\n{USAGE}");
             std::process::exit(2);
@@ -3627,6 +3893,7 @@ fn main() -> Result<()> {
 const USAGE: &str = "usage: sopedu-dns [CONFIG]           run with CONFIG (default ./config.toml)
        sopedu-dns --check [CONFIG]   validate CONFIG and exit
        sopedu-dns --version
+       sopedu-dns --hash-ui-password  hash a password read from stdin
        sopedu-dns --help";
 
 /// Names the config key and a likely fix for the two common bind failures;
@@ -3645,6 +3912,7 @@ fn bind_error(key: &str, addr: SocketAddr, error: std::io::Error) -> String {
 }
 
 async fn run(cfg: Config, path: PathBuf) -> Result<()> {
+    let auth = cfg.ui_editable.then(|| ui_control::Auth::new(&cfg)).transpose()?;
     let worker_threads = effective_worker_threads(cfg.worker_threads);
     let listen_addrs = cfg.listen.clone();
     // Before any listener exists, so no query goes unrecorded; the capacity
@@ -3730,6 +3998,8 @@ async fn run(cfg: Config, path: PathBuf) -> Result<()> {
         udp_permits: std::sync::OnceLock::new(),
         refresh_now: Notify::new(),
         probe: Mutex::new(None),
+        config_gate: tokio::sync::Mutex::new(()),
+        edit_revision: AtomicU64::new(0),
     });
     let probe = runtime.upstreams.spawn_probes();
     *server.probe.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(probe);
@@ -3859,7 +4129,11 @@ async fn run(cfg: Config, path: PathBuf) -> Result<()> {
     }
     let ui_task = ui.map(|listener| {
         let server = server.clone();
-        tokio::spawn(http::serve(listener, move |req| server.route(req)))
+        let path = path.clone();
+        tokio::spawn(http::serve(listener, move |req| match &auth {
+            Some(auth) => server.editable_route(req, auth, &path),
+            None => server.route(req),
+        }))
     });
     // Feeds the top-N sketches and the dashboard windows; the DNS path never
     // waits for it.
@@ -4003,7 +4277,45 @@ mod tests {
             udp_permits: std::sync::OnceLock::new(),
             refresh_now: Notify::new(),
             probe: Mutex::new(None),
+            config_gate: tokio::sync::Mutex::new(()),
+            edit_revision: AtomicU64::new(0),
         })
+    }
+
+    #[tokio::test]
+    async fn ui_rule_edits_keep_warm_dns_state_and_old_generations() {
+        let dir =
+            std::env::temp_dir().join(format!("sopedu-ui-runtime-{}-{}", std::process::id(), rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = dir.join("secret");
+        std::fs::write(&secret, ui_control::hash_password(&format!("{:032x}", rand::random::<u128>())).unwrap())
+            .unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, format!(
+            "ui_editable = true\nui_password_hash_file = \"{}\"\nstate_dir = \"{}\"\nupstreams = []\nuser_rules = [\"||base.example.com^\"]\n",
+            secret.display(), dir.join("state").display()
+        )).unwrap();
+        let s = server_exact(Config::load(&path).unwrap());
+        let before = s.runtime();
+        let _control = s.config_gate.try_lock().unwrap();
+        s.save_rules(&path, Some(vec!["||saved.example.com^".into()])).unwrap();
+        let after = s.runtime();
+        assert!(before.rules.blocked("base.example.com"));
+        assert!(!before.rules.blocked("saved.example.com"), "in-flight requests keep their old rules");
+        assert!(after.rules.blocked("saved.example.com"));
+        assert!(!same_list_config(&before.cfg, &after.cfg), "a pending old refresh cannot overwrite the edit");
+        assert!(Arc::ptr_eq(&before.cache, &after.cache));
+        assert!(Arc::ptr_eq(&before.upstreams, &after.upstreams));
+        assert!(Arc::ptr_eq(&before.inflight, &after.inflight));
+        assert!(Arc::ptr_eq(&before.fair, &after.fair));
+        assert!(Arc::ptr_eq(&before.rate, &after.rate));
+        assert!(Arc::ptr_eq(&before.capped_replies, &after.capped_replies));
+        // A changed/corrupt overlay cannot be overwritten by a save prepared
+        // against the previous state, and cannot publish a partial runtime.
+        std::fs::write(ui_control::state_path(&after.cfg), "version = 999").unwrap();
+        assert_eq!(s.save_rules(&path, None).unwrap_err().0, 409);
+        assert!(Arc::ptr_eq(&after, &s.runtime()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
     fn query(name: &str, typ: RecordType) -> Message {
         let mut q = Message::new(42, MessageType::Query, OpCode::Query);
@@ -8922,6 +9234,8 @@ mod rfc_tests {
             udp_permits: std::sync::OnceLock::new(),
             refresh_now: Notify::new(),
             probe: Mutex::new(None),
+            config_gate: tokio::sync::Mutex::new(()),
+            edit_revision: AtomicU64::new(0),
         })
     }
 
@@ -9215,6 +9529,8 @@ mod rfc_tests_wire {
             udp_permits: std::sync::OnceLock::new(),
             refresh_now: Notify::new(),
             probe: Mutex::new(None),
+            config_gate: tokio::sync::Mutex::new(()),
+            edit_revision: AtomicU64::new(0),
         })
     }
 
