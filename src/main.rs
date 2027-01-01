@@ -4288,7 +4288,8 @@ mod tests {
             std::env::temp_dir().join(format!("sopedu-ui-runtime-{}-{}", std::process::id(), rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();
         let secret = dir.join("secret");
-        std::fs::write(&secret, ui_control::hash_password("correct horse battery").unwrap()).unwrap();
+        std::fs::write(&secret, ui_control::hash_password(&format!("{:032x}", rand::random::<u128>())).unwrap())
+            .unwrap();
         let path = dir.join("config.toml");
         std::fs::write(&path, format!(
             "ui_editable = true\nui_password_hash_file = \"{}\"\nstate_dir = \"{}\"\nupstreams = []\nuser_rules = [\"||base.example.com^\"]\n",

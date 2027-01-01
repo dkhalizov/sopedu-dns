@@ -293,10 +293,15 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    fn password() -> &'static str {
+        static PASSWORD: OnceLock<String> = OnceLock::new();
+        PASSWORD.get_or_init(token)
+    }
+
     fn config(dir: &Temp) -> Config {
         static HASH: OnceLock<String> = OnceLock::new();
         let secret = dir.0.join("secret");
-        fs::write(&secret, HASH.get_or_init(|| hash_password("correct horse battery").unwrap())).unwrap();
+        fs::write(&secret, HASH.get_or_init(|| hash_password(password()).unwrap())).unwrap();
         Config { ui_editable: true, state_dir: dir.0.join("state"), ui_password_hash_file: secret, ..Config::default() }
     }
 
@@ -356,10 +361,10 @@ mod tests {
         let dir = Temp::new();
         let cfg = config(&dir);
         let auth = Auth::new(&cfg).unwrap();
-        assert_eq!(auth.login("wrong").status, 401);
-        assert_eq!(auth.login("correct horse battery").status, 429);
+        assert_eq!(auth.login(&token()).status, 401);
+        assert_eq!(auth.login(password()).status, 429);
         auth.state.lock().unwrap().next_login = Instant::now();
-        let reply = auth.login("correct horse battery");
+        let reply = auth.login(password());
         assert_eq!(reply.status, 303);
         let cookie = reply.cookie.unwrap();
         assert!(cookie.contains("HttpOnly; SameSite=Strict; Path=/; Max-Age=3600"));
@@ -377,7 +382,7 @@ mod tests {
         drop(state);
         assert!(auth.csrf(Some("sopedu_session=old")).is_none());
         let _held = auth.verifier.lock().unwrap();
-        assert_eq!(auth.login("correct horse battery").status, 429);
+        assert_eq!(auth.login(password()).status, 429);
     }
 
     #[test]

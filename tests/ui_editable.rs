@@ -72,8 +72,8 @@ fn encode(text: &str) -> String {
 fn form(csrf: &str, revision: &str, action: &str, rules: &str) -> String {
     format!("csrf={csrf}&revision={revision}&action={action}&rules={}", encode(rules))
 }
-fn login(ui: SocketAddr) -> (String, String, String) {
-    let response = request(ui, "POST", "/login", "password=correct%20horse%20battery", "", true);
+fn login(ui: SocketAddr, password: &str) -> (String, String, String) {
+    let response = request(ui, "POST", "/login", &format!("password={}", encode(password)), "", true);
     assert_eq!(response.status, 303, "{}", response.body);
     assert!(response.head.contains("HttpOnly; SameSite=Strict; Path=/; Max-Age=3600"));
     let cookie = response
@@ -111,13 +111,14 @@ fn password_hash_helper_reads_stdin_and_handles_line_endings() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        write!(helper.stdin.take().unwrap(), "correct horse battery{ending}").unwrap();
+        let password = format!("test {:032x}", rand::random::<u128>());
+        write!(helper.stdin.take().unwrap(), "{password}{ending}").unwrap();
         let output = helper.wait_with_output().unwrap();
         assert!(output.status.success());
         let text = String::from_utf8(output.stdout).unwrap();
         let hash = PasswordHash::new(text.trim()).unwrap();
-        Argon2::default().verify_password(b"correct horse battery", &hash).unwrap();
-        assert!(!text.contains("correct horse battery"));
+        Argon2::default().verify_password(password.as_bytes(), &hash).unwrap();
+        assert!(!text.contains(&password));
         assert!(output.stderr.is_empty());
     }
 }
@@ -127,8 +128,9 @@ fn editable_rules_auth_csrf_conflicts_persistence_restore_and_dns() {
     let dir =
         Temp(std::env::temp_dir().join(format!("sopedu-editable-{}-{}", std::process::id(), rand::random::<u64>())));
     fs::create_dir_all(&dir.0).unwrap();
+    let password = format!("test {:032x}", rand::random::<u128>());
     let secret = dir.0.join("password.hash");
-    fs::write(&secret, sopedu_dns::ui_control::hash_password("correct horse battery").unwrap()).unwrap();
+    fs::write(&secret, sopedu_dns::ui_control::hash_password(&password).unwrap()).unwrap();
     let dns_addr = addr();
     let ui = addr();
     let path = dir.0.join("config.toml");
@@ -140,7 +142,7 @@ fn editable_rules_auth_csrf_conflicts_persistence_restore_and_dns() {
     assert_eq!(request(ui, "GET", "/healthz", "", "", false).status, 200);
     assert_eq!(request(ui, "POST", "/rules", "action=save&rules=", "", true).status, 401);
     assert_eq!(request(ui, "POST", "/login", "password=anything", "", false).status, 403);
-    let (cookie, csrf, revision) = login(ui);
+    let (cookie, csrf, revision) = login(ui, &password);
     assert_eq!(dns(dns_addr, "base.example.com"), ResponseCode::NXDomain);
     assert_eq!(request(ui, "POST", "/rules", &form("forged", &revision, "save", ""), &cookie, true).status, 403);
     assert!(!dir.0.join("state/state.toml").exists());
@@ -184,7 +186,7 @@ fn editable_rules_auth_csrf_conflicts_persistence_restore_and_dns() {
     let server = start(&path, ui);
     assert_eq!(request(ui, "GET", "/api/log", "", &cookie, false).status, 401, "restart revokes sessions");
     assert_eq!(dns(dns_addr, "saved.example.com"), ResponseCode::NXDomain, "saved rules survive restart");
-    let (cookie, csrf, revision) = login(ui);
+    let (cookie, csrf, revision) = login(ui, &password);
     let cleared = request(ui, "POST", "/rules", &form(&csrf, &revision, "save", ""), &cookie, true);
     assert_eq!(cleared.status, 200);
     assert_eq!(dns(dns_addr, "saved.example.com"), ResponseCode::ServFail);
@@ -204,7 +206,7 @@ fn editable_rules_auth_csrf_conflicts_persistence_restore_and_dns() {
     drop(server);
     let server = start(&path, ui);
     assert_eq!(dns(dns_addr, "base.example.com"), ResponseCode::ServFail);
-    let (cookie, csrf, _) = login(ui);
+    let (cookie, csrf, _) = login(ui, &password);
     let update = |action: &str| {
         let page = request(ui, "GET", "/clients", "", &cookie, false);
         let revision = hidden(&page.body, "revision");
